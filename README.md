@@ -6,7 +6,7 @@ Pure-Rust `no_std` implementation of OSCORE (RFC 8613) for securing CoAP message
 
 - AES-CCM-16-64-128 authenticated encryption (RFC 8613 mandatory algorithm)
 - HKDF-SHA256 key derivation
-- Full replay protection with 32-bit sliding window
+- Full replay protection with a sliding window: 32 messages by default, or larger with `Context::with_window`
 - Request/response correlation
 - Optional EDHOC (RFC 9528) Suite 0 for key establishment
 
