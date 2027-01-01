@@ -274,6 +274,17 @@ pub struct ReservedSender<'a> {
     sequence: OscoreSeqNum,
 }
 
+/// How a received response is protected against replays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    /// One response per request, tracked in a window of request PIVs.
+    Ordinary,
+    /// Many responses per request, each with a fresh PIV of the responder.
+    Observe,
+    /// One response per request, tracked by the caller.
+    Tracked,
+}
+
 /// Authenticated response awaiting atomic replay-state acceptance.
 ///
 /// Plaintext is intentionally inaccessible until [`PendingResponse::commit`]. Dropping this
@@ -1316,7 +1327,12 @@ impl Context {
         ciphertext: &[u8],
         request_piv: &[u8],
     ) -> Result<PendingResponse<'_>, OscoreError> {
-        self.begin_unprotect_response_mode(oscore_option, ciphertext, request_piv, false)
+        self.begin_unprotect_response_mode(
+            oscore_option,
+            ciphertext,
+            request_piv,
+            ResponseMode::Ordinary,
+        )
     }
 
     /// Authenticate an Observe notification bound to an original OSCORE request.
@@ -1338,7 +1354,12 @@ impl Context {
         ciphertext: &[u8],
         request_piv: &[u8],
     ) -> Result<PendingResponse<'_>, OscoreError> {
-        self.begin_unprotect_response_mode(oscore_option, ciphertext, request_piv, true)
+        self.begin_unprotect_response_mode(
+            oscore_option,
+            ciphertext,
+            request_piv,
+            ResponseMode::Observe,
+        )
     }
 
     fn begin_unprotect_response_mode(
@@ -1346,7 +1367,7 @@ impl Context {
         oscore_option: &[u8],
         ciphertext: &[u8],
         request_piv: &[u8],
-        observe: bool,
+        mode: ResponseMode,
     ) -> Result<PendingResponse<'_>, OscoreError> {
         if ciphertext.len() < TAG_LEN + 1 {
             return Err(OscoreError::InvalidParam);
@@ -1366,13 +1387,13 @@ impl Context {
         }
 
         let request_seq = OscoreSeqNum::from_piv(request_piv).ok_or(OscoreError::InvalidParam)?;
-        if !observe && self.is_received_response_reuse(request_seq) {
+        if mode == ResponseMode::Ordinary && self.is_received_response_reuse(request_seq) {
             return Err(OscoreError::Replay);
         }
 
         // A response without a PIV derives its nonce from the request. That construction is
         // safe only once and therefore cannot represent a stream of Observe notifications.
-        if observe && opt.piv_len == 0 {
+        if mode == ResponseMode::Observe && opt.piv_len == 0 {
             return Err(OscoreError::InvalidParam);
         }
 
@@ -1382,7 +1403,8 @@ impl Context {
             request_piv
         };
 
-        let response_seq = if opt.piv_len > 0 {
+        // For a tracked response, RFC 8613 Section 7.4 does not use the PIV against replays.
+        let response_seq = if opt.piv_len > 0 && mode != ResponseMode::Tracked {
             let seq = OscoreSeqNum::from_piv(piv).ok_or(OscoreError::InvalidParam)?;
             // Explicit response PIVs have their own receive window. Do not mix it with the
             // request receive window or with the responder's no-PIV nonce-reuse window.
@@ -1457,7 +1479,7 @@ impl Context {
             context: self,
             request_seq,
             response_seq,
-            mark_request_used: !observe,
+            mark_request_used: mode == ResponseMode::Ordinary,
             code,
             options,
             payload,
@@ -1487,6 +1509,37 @@ impl Context {
     ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
         self.begin_unprotect_observe_response(oscore_option, ciphertext, request_piv)?
             .commit()
+    }
+
+    /// Unprotect a response to a request that the caller still tracks.
+    ///
+    /// [`Context::unprotect_response`] rejects every response to a request that is older than its
+    /// window, even the first one, because it can no longer tell whether it accepted one before.
+    /// That can happen to a slow response while newer requests are answered. This method has no
+    /// such limit.
+    ///
+    /// # Security
+    ///
+    /// This method does not detect replays, and changes no state. The caller MUST remember which
+    /// requests are open, and MUST accept only one response for each: after the first success, it
+    /// must not call this method for the same `request_piv` again. This is how RFC 8613
+    /// Section 7.4 protects responses. Like the other methods, it rejects a response that was
+    /// changed or belongs to another request.
+    ///
+    /// For Observe notifications, use [`Context::unprotect_observe_response`].
+    pub fn unprotect_tracked_response(
+        &mut self,
+        oscore_option: &[u8],
+        ciphertext: &[u8],
+        request_piv: &[u8],
+    ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
+        self.begin_unprotect_response_mode(
+            oscore_option,
+            ciphertext,
+            request_piv,
+            ResponseMode::Tracked,
+        )?
+        .commit()
     }
 
     fn is_response_reuse(&self, seq: OscoreSeqNum) -> bool {
@@ -3687,6 +3740,92 @@ mod tests {
                 .unwrap_err(),
             OscoreError::Replay
         );
+    }
+
+    /// The response to the first request is delayed on the way, while `newer` other ones arrive.
+    /// Returns the requester, the PIV of the request, and the OSCORE option and the ciphertext.
+    fn late_response(
+        newer: usize,
+        include_piv: bool,
+    ) -> (Context, [u8; 1], [std::vec::Vec<u8>; 2]) {
+        let master_secret = hex!("0102030405060708090a0b0c0d0e0f10");
+        let mut alice = Context::new_ephemeral(&master_secret, None, &[0], &[1]).unwrap();
+        let mut bob = Context::new_ephemeral(&master_secret, None, &[1], &[0]).unwrap();
+        let (_, late_option) = alice.protect_request(0x01, &[], b"slow").unwrap();
+        let late_piv = [late_option[1]];
+        let late = bob
+            .protect_response(0x45, &[], b"late", &[0], &late_piv, include_piv)
+            .unwrap();
+        for _ in 0..newer {
+            let (_, option) = alice.protect_request(0x01, &[], b"quick").unwrap();
+            let piv = &option[1..2];
+            let response = bob
+                .protect_response(0x45, &[], b"quick", &[0], piv, false)
+                .unwrap();
+            alice
+                .unprotect_response(&response.1, &response.0, piv)
+                .unwrap();
+        }
+        (alice, late_piv, [late.1.to_vec(), late.0.to_vec()])
+    }
+
+    #[test]
+    fn ordinary_response_is_rejected_outside_the_window() {
+        for include_piv in [false, true] {
+            let (mut alice, piv, [option, ciphertext]) = late_response(31, include_piv);
+            alice
+                .unprotect_response(&option, &ciphertext, &piv)
+                .unwrap();
+            let (mut alice, piv, [option, ciphertext]) = late_response(32, include_piv);
+            assert_eq!(
+                alice
+                    .unprotect_response(&option, &ciphertext, &piv)
+                    .unwrap_err(),
+                OscoreError::Replay
+            );
+        }
+    }
+
+    #[test]
+    fn tracked_response_is_accepted_at_any_age() {
+        for include_piv in [false, true] {
+            for newer in [0, 31, 32, 200] {
+                let (mut alice, piv, [option, ciphertext]) = late_response(newer, include_piv);
+                let before = alice.recipient_replay_state();
+                let (code, options, payload) = alice
+                    .unprotect_tracked_response(&option, &ciphertext, &piv)
+                    .unwrap();
+                assert_eq!((code, options.len()), (0x45, 0));
+                assert_eq!(payload, b"late");
+                assert_eq!(alice.recipient_replay_state(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_response_must_be_authentic_and_for_its_request() {
+        for include_piv in [false, true] {
+            let (mut alice, piv, [option, ciphertext]) = late_response(40, include_piv);
+            for byte in 0..ciphertext.len() {
+                let mut changed = ciphertext.clone();
+                changed[byte] ^= 1;
+                assert_eq!(
+                    alice
+                        .unprotect_tracked_response(&option, &changed, &piv)
+                        .unwrap_err(),
+                    OscoreError::DecryptFailed
+                );
+            }
+            assert_eq!(
+                alice
+                    .unprotect_tracked_response(&option, &ciphertext, &[piv[0] + 1])
+                    .unwrap_err(),
+                OscoreError::DecryptFailed
+            );
+            alice
+                .unprotect_tracked_response(&option, &ciphertext, &piv)
+                .unwrap();
+        }
     }
 
     #[test]
