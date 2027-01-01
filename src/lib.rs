@@ -109,8 +109,17 @@ pub const COAP_OPTION_OSCORE: u16 = 9;
 
 /// Default replay window size in messages (RFC 8613 Section 3.2.2).
 ///
-/// [`Context::with_window`] makes contexts with a larger one.
+/// [`Context::with_sizes`] makes contexts with a larger one.
 pub const WINDOW_SIZE: u32 = 32;
+
+/// Default for the longest payload, in bytes. [`Context::with_sizes`] makes contexts with another one.
+pub const DEFAULT_PAYLOAD_LEN: usize = 128;
+
+/// Default for the longest ciphertext with its tag, in bytes.
+pub const DEFAULT_MESSAGE_LEN: usize = 280;
+
+/// The longest inner CoAP options, in bytes.
+pub const INNER_OPTIONS_MAX_LEN: usize = 128;
 
 /// Messages per word of a replay window.
 const WORD_BITS: u64 = u32::BITS as u64;
@@ -315,8 +324,13 @@ pub enum ReservationError<E> {
 }
 
 /// Exclusive, one-use capability for sender-sequence encryption.
-pub struct ReservedSender<'a, const WORDS: usize = 1> {
-    context: &'a mut Context<WORDS>,
+pub struct ReservedSender<
+    'a,
+    const WORDS: usize = 1,
+    const PAYLOAD: usize = DEFAULT_PAYLOAD_LEN,
+    const MESSAGE: usize = DEFAULT_MESSAGE_LEN,
+> {
+    context: &'a mut Context<WORDS, PAYLOAD, MESSAGE>,
     sequence: OscoreSeqNum,
 }
 
@@ -324,21 +338,35 @@ pub struct ReservedSender<'a, const WORDS: usize = 1> {
 ///
 /// Plaintext is intentionally inaccessible until [`PendingResponse::commit`]. Dropping this
 /// value leaves the context unchanged, so transport acknowledgement failure remains retryable.
-pub struct PendingResponse<'a, const WORDS: usize = 1> {
-    context: &'a mut Context<WORDS>,
+pub struct PendingResponse<
+    'a,
+    const WORDS: usize = 1,
+    const PAYLOAD: usize = DEFAULT_PAYLOAD_LEN,
+    const MESSAGE: usize = DEFAULT_MESSAGE_LEN,
+> {
+    context: &'a mut Context<WORDS, PAYLOAD, MESSAGE>,
     request_seq: OscoreSeqNum,
     response_seq: Option<OscoreSeqNum>,
     mark_request_used: bool,
     code: u8,
-    options: heapless::Vec<u8, 128>,
-    payload: heapless::Vec<u8, 128>,
+    options: heapless::Vec<u8, INNER_OPTIONS_MAX_LEN>,
+    payload: heapless::Vec<u8, PAYLOAD>,
 }
 
-impl<const WORDS: usize> PendingResponse<'_, WORDS> {
+impl<const WORDS: usize, const PAYLOAD: usize, const MESSAGE: usize>
+    PendingResponse<'_, WORDS, PAYLOAD, MESSAGE>
+{
     /// Accept the request Partial IV exactly once and release the authenticated plaintext.
     pub fn commit(
         self,
-    ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
+    ) -> Result<
+        (
+            u8,
+            heapless::Vec<u8, INNER_OPTIONS_MAX_LEN>,
+            heapless::Vec<u8, PAYLOAD>,
+        ),
+        OscoreError,
+    > {
         if !matches!(self.code >> 5, 2..=5) {
             return Err(OscoreError::InvalidParam);
         }
@@ -370,8 +398,18 @@ enum Construction {
 /// A context remembers the last `32 * WORDS` messages, by default 32. A message that arrives later
 /// than that is rejected, because it can no longer be told from a replay. CoAP sends a lost confirmable
 /// message again with the same Partial IV, so a peer that sends many other messages in the meantime
-/// needs a larger window. Make such a context with [`Context::with_window`]. It has four windows
-/// (requests, and three for responses), so each word costs 16 bytes.
+/// needs a larger window. It has four windows (requests, and three for responses), so each word costs
+/// 16 bytes.
+///
+/// # Message Size
+///
+/// `PAYLOAD` is the longest payload in bytes, by default 128. `MESSAGE` is the longest ciphertext with
+/// its tag, by default 280. It holds the code, the inner options, a payload marker and the payload, so it
+/// must be at least `PAYLOAD + 10`, or `PAYLOAD + 138` if the inner options can have their full 128
+/// bytes. A context does not store messages, but the results are returned by value, so they use that much
+/// of the stack.
+///
+/// [`Context::with_sizes`] makes contexts with other sizes.
 ///
 /// # Thread Safety
 ///
@@ -385,7 +423,11 @@ enum Construction {
 /// All key material zeroized on drop via `Zeroize`.
 #[derive(Zeroize)]
 #[zeroize(drop)]
-pub struct Context<const WORDS: usize = 1> {
+pub struct Context<
+    const WORDS: usize = 1,
+    const PAYLOAD: usize = DEFAULT_PAYLOAD_LEN,
+    const MESSAGE: usize = DEFAULT_MESSAGE_LEN,
+> {
     // Common context
     master_secret: [u8; KEY_LEN],
     master_salt: [u8; SALT_MAX_LEN],
@@ -425,7 +467,9 @@ pub struct Context<const WORDS: usize = 1> {
     context_id: ContextId,
 }
 
-impl<const WORDS: usize> core::fmt::Debug for Context<WORDS> {
+impl<const WORDS: usize, const PAYLOAD: usize, const MESSAGE: usize> core::fmt::Debug
+    for Context<WORDS, PAYLOAD, MESSAGE>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Context")
             .field("master_secret", &"[REDACTED]")
@@ -448,7 +492,9 @@ impl<const WORDS: usize> core::fmt::Debug for Context<WORDS> {
     }
 }
 
-impl<const WORDS: usize> Context<WORDS> {
+impl<const WORDS: usize, const PAYLOAD: usize, const MESSAGE: usize>
+    Context<WORDS, PAYLOAD, MESSAGE>
+{
     /// Atomically activate a newly established context in its authoritative store.
     ///
     /// This consumes an EDHOC-exported context and registers its initial sender state
@@ -494,22 +540,34 @@ impl<const WORDS: usize> Context<WORDS> {
         Ok(self)
     }
 
-    /// Like [`Context::new`], but with a replay window of `32 * WORDS` messages.
+    /// Like [`Context::new`], but with the sizes that the type says.
     ///
-    /// For example, `Context::<32>::with_window(..)` remembers 1,024 messages. `WORDS` must not be 0.
-    /// The peer does not need to use the same size.
+    /// For example, `Context::<32>::with_sizes(..)` remembers 1,024 messages, and
+    /// `Context::<32, 1100, 1238>::with_sizes(..)` also takes payloads of up to 1,100 bytes. Sizes that
+    /// cannot work do not compile. The peer can use other sizes, but it cannot send more than fits here.
     ///
     /// # Errors
     ///
     /// The same as for [`Context::new`].
-    pub fn with_window(
+    pub fn with_sizes(
         master_secret: &[u8; KEY_LEN],
         master_salt: Option<&[u8]>,
         id_context: Option<&[u8]>,
         sender_id: &[u8],
         recipient_id: &[u8],
     ) -> Result<Self, OscoreError> {
-        const { assert!(WORDS > 0, "a replay window needs at least one word") };
+        const {
+            assert!(WORDS > 0, "a replay window needs at least one word");
+            assert!(
+                MESSAGE >= 1 + 1 + PAYLOAD + TAG_LEN,
+                "MESSAGE must hold the code, the payload marker, the payload and the tag"
+            );
+            // AES-CCM-16-64-128 has a length field of 2 bytes.
+            assert!(
+                MESSAGE - TAG_LEN <= u16::MAX as usize,
+                "MESSAGE is too long for the algorithm"
+            );
+        };
         if sender_id.len() > NONCE_ID_LEN || recipient_id.len() > NONCE_ID_LEN {
             return Err(OscoreError::InvalidParam);
         }
@@ -606,7 +664,7 @@ impl Context {
         sender_id: &[u8],
         recipient_id: &[u8],
     ) -> Result<Self, OscoreError> {
-        Self::with_window(
+        Self::with_sizes(
             master_secret,
             master_salt,
             id_context,
@@ -734,7 +792,9 @@ impl Context {
     }
 }
 
-impl<const WORDS: usize> Context<WORDS> {
+impl<const WORDS: usize, const PAYLOAD: usize, const MESSAGE: usize>
+    Context<WORDS, PAYLOAD, MESSAGE>
+{
     fn set_sender_state(&mut self, state: SenderSequenceState) -> Result<(), OscoreError> {
         let sequence = OscoreSeqNum::new(state.next_sequence).ok_or(OscoreError::InvalidParam)?;
         if state.exhausted && state.next_sequence != OscoreSeqNum::MAX {
@@ -803,7 +863,7 @@ impl<const WORDS: usize> Context<WORDS> {
     pub fn reserve_sender<S: ContextStateStore<WORDS>>(
         &mut self,
         store: &mut S,
-    ) -> Result<ReservedSender<'_, WORDS>, ReservationError<S::Error>> {
+    ) -> Result<ReservedSender<'_, WORDS, PAYLOAD, MESSAGE>, ReservationError<S::Error>> {
         if !self.active {
             return Err(ReservationError::Conflict);
         }
@@ -848,12 +908,11 @@ impl<const WORDS: usize> Context<WORDS> {
         if !self.active {
             return Err(OscoreError::InvalidParam);
         }
-        const RECEIVER_OUTPUT_CAP: usize = 128;
-        if class_e_options.len() > RECEIVER_OUTPUT_CAP {
-            return Err(BufferTooSmall::new(class_e_options.len(), RECEIVER_OUTPUT_CAP).into());
+        if class_e_options.len() > INNER_OPTIONS_MAX_LEN {
+            return Err(BufferTooSmall::new(class_e_options.len(), INNER_OPTIONS_MAX_LEN).into());
         }
-        if payload.len() > RECEIVER_OUTPUT_CAP {
-            return Err(BufferTooSmall::new(payload.len(), RECEIVER_OUTPUT_CAP).into());
+        if payload.len() > PAYLOAD {
+            return Err(BufferTooSmall::new(payload.len(), PAYLOAD).into());
         }
 
         let required = 1usize
@@ -862,8 +921,8 @@ impl<const WORDS: usize> Context<WORDS> {
             .and_then(|n| n.checked_add(payload.len()))
             .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or(OscoreError::InvalidParam)?;
-        if required > 280 {
-            return Err(BufferTooSmall::new(required, 280).into());
+        if required > MESSAGE {
+            return Err(BufferTooSmall::new(required, MESSAGE).into());
         }
 
         let option_required = 1
@@ -903,12 +962,11 @@ impl<const WORDS: usize> Context<WORDS> {
         {
             return Err(OscoreError::InvalidParam);
         }
-        const RECEIVER_OUTPUT_CAP: usize = 128;
-        if class_e_options.len() > RECEIVER_OUTPUT_CAP {
-            return Err(BufferTooSmall::new(class_e_options.len(), RECEIVER_OUTPUT_CAP).into());
+        if class_e_options.len() > INNER_OPTIONS_MAX_LEN {
+            return Err(BufferTooSmall::new(class_e_options.len(), INNER_OPTIONS_MAX_LEN).into());
         }
-        if payload.len() > RECEIVER_OUTPUT_CAP {
-            return Err(BufferTooSmall::new(payload.len(), RECEIVER_OUTPUT_CAP).into());
+        if payload.len() > PAYLOAD {
+            return Err(BufferTooSmall::new(payload.len(), PAYLOAD).into());
         }
         let (parsed_options, parsed_payload) = parse_inner_body(class_e_options)?;
         if parsed_options != class_e_options || !parsed_payload.is_empty() {
@@ -920,8 +978,8 @@ impl<const WORDS: usize> Context<WORDS> {
             .and_then(|n| n.checked_add(payload.len()))
             .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or(OscoreError::InvalidParam)?;
-        if required > 280 {
-            return Err(BufferTooSmall::new(required, 280).into());
+        if required > MESSAGE {
+            return Err(BufferTooSmall::new(required, MESSAGE).into());
         }
         Ok(())
     }
@@ -975,7 +1033,7 @@ impl<const WORDS: usize> Context<WORDS> {
         payload: &[u8],
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
@@ -996,8 +1054,7 @@ impl<const WORDS: usize> Context<WORDS> {
         // ponytail: empty AAD for now, proper AAD structure in RFC 8613 Section 5.4
         let cipher =
             AesCcm::new_from_slice(&self.sender_key).map_err(|_| OscoreError::KeyDerivation)?;
-        const CT_CAP: usize = 280;
-        let mut ct_out = heapless::Vec::<u8, CT_CAP>::new();
+        let mut ct_out = heapless::Vec::<u8, MESSAGE>::new();
         // Calculate required size for error reporting
         let ct_required = 1
             + class_e_options.len()
@@ -1007,7 +1064,7 @@ impl<const WORDS: usize> Context<WORDS> {
                 1 + payload.len()
             }
             + TAG_LEN;
-        let ct_err = || BufferTooSmall::new(ct_required, CT_CAP);
+        let ct_err = || BufferTooSmall::new(ct_required, MESSAGE);
         ct_out.push(code).map_err(|_| ct_err())?;
         ct_out
             .extend_from_slice(class_e_options)
@@ -1028,13 +1085,13 @@ impl<const WORDS: usize> Context<WORDS> {
         ct_out.extend_from_slice(&tag).map_err(|_| ct_err())?;
 
         // Build OSCORE option
-        const OPT_CAP: usize = OSCORE_OPTION_MAX_LEN;
-        let mut opt = heapless::Vec::<u8, OPT_CAP>::new();
+        const OMESSAGE: usize = OSCORE_OPTION_MAX_LEN;
+        let mut opt = heapless::Vec::<u8, OMESSAGE>::new();
         let has_context = self.id_context_present;
         let flags = 0x08 | u8::from(has_context) << 4 | (piv_len as u8 & 0x07);
         let context_len = usize::from(has_context) * (1 + self.id_context_len as usize);
         let opt_required = 1 + piv_len + context_len + self.sender_id_len as usize;
-        let opt_err = || BufferTooSmall::new(opt_required, OPT_CAP);
+        let opt_err = || BufferTooSmall::new(opt_required, OMESSAGE);
         opt.push(flags).map_err(|_| opt_err())?;
         opt.extend_from_slice(&piv[..piv_len])
             .map_err(|_| opt_err())?;
@@ -1056,7 +1113,14 @@ impl<const WORDS: usize> Context<WORDS> {
         &mut self,
         oscore_option: &[u8],
         ciphertext: &[u8],
-    ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
+    ) -> Result<
+        (
+            u8,
+            heapless::Vec<u8, INNER_OPTIONS_MAX_LEN>,
+            heapless::Vec<u8, PAYLOAD>,
+        ),
+        OscoreError,
+    > {
         if ciphertext.len() < TAG_LEN + 1 {
             return Err(OscoreError::InvalidParam);
         }
@@ -1107,11 +1171,10 @@ impl<const WORDS: usize> Context<WORDS> {
         let tag = ccm::aead::Tag::<AesCcm>::from_slice(&ciphertext[tag_start..]);
         let cipher =
             AesCcm::new_from_slice(&self.recipient_key).map_err(|_| OscoreError::KeyDerivation)?;
-        const PT_CAP: usize = 256;
-        let mut plaintext = heapless::Vec::<u8, PT_CAP>::new();
+        let mut plaintext = heapless::Vec::<u8, MESSAGE>::new();
         plaintext
             .extend_from_slice(&ciphertext[..tag_start])
-            .map_err(|_| BufferTooSmall::new(tag_start, PT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(tag_start, MESSAGE))?;
         cipher
             .decrypt_in_place_detached((&nonce).into(), &aad_buf[..aad_len], &mut plaintext, tag)
             .map_err(|_| OscoreError::DecryptFailed)?;
@@ -1140,16 +1203,15 @@ impl<const WORDS: usize> Context<WORDS> {
             None => (rest, &[][..]),
         };
 
-        const OUT_CAP: usize = 128;
-        let mut options = heapless::Vec::<u8, OUT_CAP>::new();
+        let mut options = heapless::Vec::<u8, INNER_OPTIONS_MAX_LEN>::new();
         options
             .extend_from_slice(options_slice)
-            .map_err(|_| BufferTooSmall::new(options_slice.len(), OUT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(options_slice.len(), INNER_OPTIONS_MAX_LEN))?;
 
-        let mut payload = heapless::Vec::<u8, OUT_CAP>::new();
+        let mut payload = heapless::Vec::<u8, PAYLOAD>::new();
         payload
             .extend_from_slice(payload_slice)
-            .map_err(|_| BufferTooSmall::new(payload_slice.len(), OUT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(payload_slice.len(), PAYLOAD))?;
 
         // Commit only after every authenticated output fits its public bound.
         self.update_replay_window(seq);
@@ -1186,7 +1248,7 @@ impl<const WORDS: usize> Context<WORDS> {
         include_piv: bool,
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
@@ -1239,8 +1301,7 @@ impl<const WORDS: usize> Context<WORDS> {
         let nonce = compute_nonce(nonce_id, &nonce_piv[..piv_len], &self.common_iv);
 
         // Build plaintext: code || options || 0xFF || payload
-        const CT_CAP: usize = 280;
-        let mut ct_out = heapless::Vec::<u8, CT_CAP>::new();
+        let mut ct_out = heapless::Vec::<u8, MESSAGE>::new();
         let ct_required = 1
             + class_e_options.len()
             + if payload.is_empty() {
@@ -1249,7 +1310,7 @@ impl<const WORDS: usize> Context<WORDS> {
                 1 + payload.len()
             }
             + TAG_LEN;
-        let ct_err = || BufferTooSmall::new(ct_required, CT_CAP);
+        let ct_err = || BufferTooSmall::new(ct_required, MESSAGE);
         ct_out.push(code).map_err(|_| ct_err())?;
         ct_out
             .extend_from_slice(class_e_options)
@@ -1272,16 +1333,16 @@ impl<const WORDS: usize> Context<WORDS> {
         ct_out.extend_from_slice(&tag).map_err(|_| ct_err())?;
 
         // Build OSCORE option
-        const OPT_CAP: usize = OSCORE_OPTION_MAX_LEN;
-        let mut opt = heapless::Vec::<u8, OPT_CAP>::new();
+        const OMESSAGE: usize = OSCORE_OPTION_MAX_LEN;
+        let mut opt = heapless::Vec::<u8, OMESSAGE>::new();
 
         if let Some(len) = piv_for_option {
             // Include PIV in option
             let flags = len as u8 & 0x07;
             opt.push(flags)
-                .map_err(|_| BufferTooSmall::new(1 + len, OPT_CAP))?;
+                .map_err(|_| BufferTooSmall::new(1 + len, OMESSAGE))?;
             opt.extend_from_slice(&nonce_piv[..len])
-                .map_err(|_| BufferTooSmall::new(1 + len, OPT_CAP))?;
+                .map_err(|_| BufferTooSmall::new(1 + len, OMESSAGE))?;
         }
 
         if let Some(seq) = resp_seq {
@@ -1301,7 +1362,7 @@ impl<const WORDS: usize> Context<WORDS> {
         request_piv: &[u8],
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
@@ -1335,28 +1396,28 @@ impl<const WORDS: usize> Context<WORDS> {
         response_piv: &[u8],
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
     > {
         let nonce = compute_nonce(self.sender_id(), response_piv, &self.common_iv);
-        let mut ct_out = heapless::Vec::<u8, 280>::new();
+        let mut ct_out = heapless::Vec::<u8, MESSAGE>::new();
         let required =
             1 + class_e_options.len() + usize::from(!payload.is_empty()) + payload.len() + TAG_LEN;
         ct_out
             .push(code)
-            .map_err(|_| BufferTooSmall::new(required, 280))?;
+            .map_err(|_| BufferTooSmall::new(required, MESSAGE))?;
         ct_out
             .extend_from_slice(class_e_options)
-            .map_err(|_| BufferTooSmall::new(required, 280))?;
+            .map_err(|_| BufferTooSmall::new(required, MESSAGE))?;
         if !payload.is_empty() {
             ct_out
                 .push(0xff)
-                .map_err(|_| BufferTooSmall::new(required, 280))?;
+                .map_err(|_| BufferTooSmall::new(required, MESSAGE))?;
             ct_out
                 .extend_from_slice(payload)
-                .map_err(|_| BufferTooSmall::new(required, 280))?;
+                .map_err(|_| BufferTooSmall::new(required, MESSAGE))?;
         }
         let mut aad_buf = [0u8; 64];
         let aad_len = build_aad_cbor(request_kid, request_piv, &mut aad_buf)?;
@@ -1367,7 +1428,7 @@ impl<const WORDS: usize> Context<WORDS> {
             .map_err(|_| OscoreError::EncryptFailed)?;
         ct_out
             .extend_from_slice(&tag)
-            .map_err(|_| BufferTooSmall::new(required, 280))?;
+            .map_err(|_| BufferTooSmall::new(required, MESSAGE))?;
 
         let mut option = heapless::Vec::<u8, OSCORE_OPTION_MAX_LEN>::new();
         option
@@ -1399,7 +1460,7 @@ impl<const WORDS: usize> Context<WORDS> {
         oscore_option: &[u8],
         ciphertext: &[u8],
         request_piv: &[u8],
-    ) -> Result<PendingResponse<'_, WORDS>, OscoreError> {
+    ) -> Result<PendingResponse<'_, WORDS, PAYLOAD, MESSAGE>, OscoreError> {
         self.begin_unprotect_response_mode(oscore_option, ciphertext, request_piv, false)
     }
 
@@ -1421,7 +1482,7 @@ impl<const WORDS: usize> Context<WORDS> {
         oscore_option: &[u8],
         ciphertext: &[u8],
         request_piv: &[u8],
-    ) -> Result<PendingResponse<'_, WORDS>, OscoreError> {
+    ) -> Result<PendingResponse<'_, WORDS, PAYLOAD, MESSAGE>, OscoreError> {
         self.begin_unprotect_response_mode(oscore_option, ciphertext, request_piv, true)
     }
 
@@ -1431,7 +1492,7 @@ impl<const WORDS: usize> Context<WORDS> {
         ciphertext: &[u8],
         request_piv: &[u8],
         observe: bool,
-    ) -> Result<PendingResponse<'_, WORDS>, OscoreError> {
+    ) -> Result<PendingResponse<'_, WORDS, PAYLOAD, MESSAGE>, OscoreError> {
         if ciphertext.len() < TAG_LEN + 1 {
             return Err(OscoreError::InvalidParam);
         }
@@ -1492,11 +1553,10 @@ impl<const WORDS: usize> Context<WORDS> {
         let tag = ccm::aead::Tag::<AesCcm>::from_slice(&ciphertext[tag_start..]);
         let cipher =
             AesCcm::new_from_slice(&self.recipient_key).map_err(|_| OscoreError::KeyDerivation)?;
-        const PT_CAP: usize = 256;
-        let mut plaintext = heapless::Vec::<u8, PT_CAP>::new();
+        let mut plaintext = heapless::Vec::<u8, MESSAGE>::new();
         plaintext
             .extend_from_slice(&ciphertext[..tag_start])
-            .map_err(|_| BufferTooSmall::new(tag_start, PT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(tag_start, MESSAGE))?;
         cipher
             .decrypt_in_place_detached((&nonce).into(), &aad_buf[..aad_len], &mut plaintext, tag)
             .map_err(|_| OscoreError::DecryptFailed)?;
@@ -1526,16 +1586,15 @@ impl<const WORDS: usize> Context<WORDS> {
             None => (rest, &[][..]),
         };
 
-        const OUT_CAP: usize = 128;
-        let mut options = heapless::Vec::<u8, OUT_CAP>::new();
+        let mut options = heapless::Vec::<u8, INNER_OPTIONS_MAX_LEN>::new();
         options
             .extend_from_slice(options_slice)
-            .map_err(|_| BufferTooSmall::new(options_slice.len(), OUT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(options_slice.len(), INNER_OPTIONS_MAX_LEN))?;
 
-        let mut payload = heapless::Vec::<u8, OUT_CAP>::new();
+        let mut payload = heapless::Vec::<u8, PAYLOAD>::new();
         payload
             .extend_from_slice(payload_slice)
-            .map_err(|_| BufferTooSmall::new(payload_slice.len(), OUT_CAP))?;
+            .map_err(|_| BufferTooSmall::new(payload_slice.len(), PAYLOAD))?;
 
         Ok(PendingResponse {
             context: self,
@@ -1554,7 +1613,14 @@ impl<const WORDS: usize> Context<WORDS> {
         oscore_option: &[u8],
         ciphertext: &[u8],
         request_piv: &[u8],
-    ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
+    ) -> Result<
+        (
+            u8,
+            heapless::Vec<u8, INNER_OPTIONS_MAX_LEN>,
+            heapless::Vec<u8, PAYLOAD>,
+        ),
+        OscoreError,
+    > {
         self.begin_unprotect_response(oscore_option, ciphertext, request_piv)?
             .commit()
     }
@@ -1568,7 +1634,14 @@ impl<const WORDS: usize> Context<WORDS> {
         oscore_option: &[u8],
         ciphertext: &[u8],
         request_piv: &[u8],
-    ) -> Result<(u8, heapless::Vec<u8, 128>, heapless::Vec<u8, 128>), OscoreError> {
+    ) -> Result<
+        (
+            u8,
+            heapless::Vec<u8, INNER_OPTIONS_MAX_LEN>,
+            heapless::Vec<u8, PAYLOAD>,
+        ),
+        OscoreError,
+    > {
         self.begin_unprotect_observe_response(oscore_option, ciphertext, request_piv)?
             .commit()
     }
@@ -1684,7 +1757,9 @@ impl<const WORDS: usize> Context<WORDS> {
     }
 }
 
-impl<const WORDS: usize> ReservedSender<'_, WORDS> {
+impl<const WORDS: usize, const PAYLOAD: usize, const MESSAGE: usize>
+    ReservedSender<'_, WORDS, PAYLOAD, MESSAGE>
+{
     /// Protect a request using this durably reserved sender sequence.
     pub fn protect_request(
         self,
@@ -1693,7 +1768,7 @@ impl<const WORDS: usize> ReservedSender<'_, WORDS> {
         payload: &[u8],
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
@@ -1712,7 +1787,7 @@ impl<const WORDS: usize> ReservedSender<'_, WORDS> {
         request_piv: &[u8],
     ) -> Result<
         (
-            heapless::Vec<u8, 280>,
+            heapless::Vec<u8, MESSAGE>,
             heapless::Vec<u8, OSCORE_OPTION_MAX_LEN>,
         ),
         OscoreError,
@@ -3209,7 +3284,7 @@ mod tests {
     /// take `fresh`.
     fn check_windows<const WORDS: usize>(accepted: &[u64], refused: &[u64], fresh: &[u64]) {
         let mut ctx: Context<WORDS> =
-            Context::with_window(&[1; KEY_LEN], None, None, &[0], &[1]).unwrap();
+            Context::with_sizes(&[1; KEY_LEN], None, None, &[0], &[1]).unwrap();
         let refusals = |ctx: &Context<WORDS>, n: u64| {
             [
                 ctx.is_replay(seq(n)),
@@ -3287,7 +3362,7 @@ mod tests {
         let secret = [3; KEY_LEN];
         let mut sender = Context::new_ephemeral(&secret, None, &[0], &[1]).unwrap();
         let mut recipient: Context<32> =
-            Context::with_window(&secret, None, None, &[1], &[0]).unwrap();
+            Context::with_sizes(&secret, None, None, &[1], &[0]).unwrap();
         let (ciphertext, option) = sender.protect_request(1, &[], b"real").unwrap();
         // The highest Partial IV there is. Accepting it would lock out the real sender.
         let forged = [0x0d, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
@@ -3304,7 +3379,7 @@ mod tests {
         let secret = [3; KEY_LEN];
         let mut sender = Context::new_ephemeral(&secret, None, &[0], &[1]).unwrap();
         let mut recipient: Context<WORDS> =
-            Context::with_window(&secret, None, None, &[1], &[0]).unwrap();
+            Context::with_sizes(&secret, None, None, &[1], &[0]).unwrap();
         let (delayed, option) = sender.protect_request(1, &[], b"delayed").unwrap();
         for _ in 0..later {
             let (ct, opt) = sender.protect_request(1, &[], b"newer").unwrap();
@@ -3326,6 +3401,168 @@ mod tests {
         assert_eq!(delayed_request::<1>(32), Err(OscoreError::Replay));
         assert_eq!(delayed_request::<32>(1023), Ok(()));
         assert_eq!(delayed_request::<32>(1024), Err(OscoreError::Replay));
+    }
+
+    /// Large enough for a payload of 1,100 bytes beside full options.
+    type Large = Context<1, 1100, 1238>;
+
+    fn large(sender_id: &[u8], recipient_id: &[u8]) -> Large {
+        let secret = [3; KEY_LEN];
+        Large::with_sizes(&secret, None, None, sender_id, recipient_id)
+            .unwrap()
+            .register_fresh(&mut AnyStore)
+            .unwrap()
+    }
+
+    /// Lets every reservation through.
+    struct AnyStore;
+    impl<const WORDS: usize> ContextStateStore<WORDS> for AnyStore {
+        type Error = core::convert::Infallible;
+        fn load_sender(
+            &mut self,
+            _: &ContextId,
+        ) -> Result<Option<SenderSequenceState>, Self::Error> {
+            Ok(None)
+        }
+        fn compare_exchange_sender(
+            &mut self,
+            _: &ContextId,
+            _: Option<SenderSequenceState>,
+            _: SenderSequenceState,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+        fn load_recipient(
+            &mut self,
+            _: &ContextId,
+        ) -> Result<Option<RecipientReplayState<WORDS>>, Self::Error> {
+            Ok(None)
+        }
+        fn save_recipient(
+            &mut self,
+            _: &ContextId,
+            _: &RecipientReplayState<WORDS>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// One inner option that takes exactly `N` bytes: number 1, with a 1-byte extended length.
+    fn inner_option<const N: usize>() -> [u8; N] {
+        let mut option = [0x22; N];
+        option[0] = 0x1d;
+        option[1] = (N - 2 - 13) as u8;
+        option
+    }
+
+    #[test]
+    fn the_largest_messages_fit_in_both_directions() {
+        let (mut alice, mut bob) = (large(&[0], &[1]), large(&[1], &[0]));
+        let (options, payload) = (inner_option::<128>(), [0x55; 1100]);
+        alice.preflight_protect_request(&options, &payload).unwrap();
+        let (ciphertext, option) = alice
+            .reserve_sender(&mut AnyStore)
+            .unwrap()
+            .protect_request(2, &options, &payload)
+            .unwrap();
+        assert_eq!(ciphertext.len(), 1238);
+        let received = bob.unprotect_request(&option, &ciphertext).unwrap();
+        assert_eq!(
+            (received.0, &received.1[..], &received.2[..]),
+            (2, &options[..], &payload[..])
+        );
+
+        // A response with the nonce of the request, and one with its own.
+        let piv = [0];
+        bob.preflight_protect_response(&options, &payload, &[0], &piv)
+            .unwrap();
+        let plain = bob
+            .protect_response(0x44, &options, &payload, &[0], &piv, false)
+            .unwrap();
+        let received = alice.unprotect_response(&plain.1, &plain.0, &piv).unwrap();
+        assert_eq!(
+            (&received.1[..], &received.2[..]),
+            (&options[..], &payload[..])
+        );
+        let own = bob
+            .reserve_sender(&mut AnyStore)
+            .unwrap()
+            .protect_response_with_piv(0x44, &options, &payload, &[0], &piv)
+            .unwrap();
+        let received = alice
+            .unprotect_observe_response(&own.1, &own.0, &piv)
+            .unwrap();
+        assert_eq!(
+            (&received.1[..], &received.2[..]),
+            (&options[..], &payload[..])
+        );
+    }
+
+    #[test]
+    fn what_the_default_sizes_allow_to_send_also_arrives() {
+        // 258 bytes before encryption. The receiver had room for only 256.
+        let secret = [3; KEY_LEN];
+        let mut alice = Context::new_ephemeral(&secret, None, &[0], &[1]).unwrap();
+        let mut bob = Context::new_ephemeral(&secret, None, &[1], &[0]).unwrap();
+        let (options, payload) = (inner_option::<128>(), [0x55; 128]);
+        alice.preflight_protect_request(&options, &payload).unwrap();
+        let (ciphertext, option) = alice.protect_request(2, &options, &payload).unwrap();
+        let received = bob.unprotect_request(&option, &ciphertext).unwrap();
+        assert_eq!(
+            (&received.1[..], &received.2[..]),
+            (&options[..], &payload[..])
+        );
+    }
+
+    #[test]
+    fn a_payload_one_byte_too_long_is_refused_and_changes_nothing() {
+        let too_small = |needed, available| {
+            Some(OscoreError::BufferTooSmall(BufferTooSmall::new(
+                needed, available,
+            )))
+        };
+        let (mut alice, mut bob) = (large(&[0], &[1]), large(&[1], &[0]));
+        let payload = [0x55; 1101];
+        assert_eq!(
+            alice.preflight_protect_request(&[], &payload).err(),
+            too_small(1101, 1100)
+        );
+        // A peer that does not check. The ciphertext fits, but the payload in it does not.
+        let sent = alice
+            .reserve_sender(&mut AnyStore)
+            .unwrap()
+            .protect_request(2, &[], &payload)
+            .unwrap();
+        assert_eq!(
+            bob.unprotect_request(&sent.1, &sent.0).err(),
+            too_small(1101, 1100)
+        );
+        assert!(!bob.is_replay(seq(0)));
+    }
+
+    #[test]
+    fn a_message_larger_than_the_buffer_is_refused_and_changes_nothing() {
+        // The peer has larger sizes than this side. Nothing may be cut off, or marked as seen.
+        let secret = [3; KEY_LEN];
+        let mut alice = large(&[0], &[1]);
+        let mut bob = Context::new_ephemeral(&secret, None, &[1], &[0]).unwrap();
+        let sent = alice
+            .reserve_sender(&mut AnyStore)
+            .unwrap()
+            .protect_request(2, &[], &[0x55; 1100])
+            .unwrap();
+        assert_eq!(
+            bob.unprotect_request(&sent.1, &sent.0).err(),
+            Some(OscoreError::BufferTooSmall(BufferTooSmall::new(1102, 280)))
+        );
+        assert!(!bob.is_replay(seq(0)));
+        // And an honest message still gets through.
+        let sent = alice
+            .reserve_sender(&mut AnyStore)
+            .unwrap()
+            .protect_request(2, &[], b"short")
+            .unwrap();
+        assert_eq!(bob.unprotect_request(&sent.1, &sent.0).unwrap().2, b"short");
     }
 
     #[test]
@@ -3369,7 +3606,7 @@ mod tests {
                 Ok(())
             }
         }
-        let new = || Context::<32>::with_window(&[3; KEY_LEN], None, None, &[1], &[0]).unwrap();
+        let new = || Context::<32>::with_sizes(&[3; KEY_LEN], None, None, &[1], &[0]).unwrap();
         let mut store = Store(None, None);
         let mut ctx = new().register_fresh(&mut store).unwrap();
         ctx.update_replay_window(seq(5));
